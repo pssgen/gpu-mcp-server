@@ -125,3 +125,7 @@ Throttle times, the power limit and the PCIe link speed are off by default in th
 go vet ./... && go test ./...
 go test -tags e2e -count=1 ./test/e2e   # needs the simulated fleet
 ```
+
+## License
+
+[Apache 2.0](LICENSE). The sample reports in `internal/telemetry/testdata` come from Telegraf and keep their [MIT license](internal/telemetry/testdata/README.md).
