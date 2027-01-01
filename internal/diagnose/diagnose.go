@@ -143,7 +143,7 @@ func (a *analysis) gpu(g *telemetry.GPU) {
 	}
 	if occupied && busy != nil && *busy <= busyIdle && !serving {
 		a.add("idle_allocation", Warning, "high", name, "GPU memory is allocated but the GPU does almost no work.",
-			"Stop or scale down the workload, or share the GPU with MIG or time-slicing. First check that it is not just between jobs, using get_metric_history.",
+			"Stop or scale down the workload, or share the GPU with MIG or time-slicing. First check its history: it may just be between jobs.",
 			show("utilization", busy, "%"), show("memory used", g.MemoryUsedPct, "%"), users(g))
 	}
 	// Inference engines reserve most memory up front, so only the KV cache
@@ -311,15 +311,6 @@ func (a *analysis) server(s *telemetry.ModelServer) {
 	waiting := has(s.Waiting, waitingRequests)
 	load := []string{show("requests waiting", s.Waiting, " on average"), show("running", s.Running, ""), show("KV cache used", s.KVCachePct, "%"),
 		show("preemptions", s.PreemptionsPerMin, "/min"), show("time to first token p95", s.TTFTP95Ms, " ms"), show("queue time p95", s.QueueP95Ms, " ms")}
-	preempting := has(s.PreemptionsPerMin, 0.1)
-	if has(s.KVCachePct, kvCacheFull) && (waiting || preempting) || preempting && waiting {
-		a.add("kv_cache_exhausted", Warning, "high", s.Name(), "The KV cache is full, so requests wait or are evicted and recomputed.",
-			"Add replicas, or free cache space: shorter maximum context, a quantized model, a higher GPU memory fraction, or tensor parallelism over more GPUs.", load...)
-		return
-	}
-	if !waiting {
-		return
-	}
 	var busiest *float64
 	for i := range a.s.GPUs {
 		if g := &a.s.GPUs[i]; slices.Contains(s.GPUs, g.UUID) {
@@ -328,6 +319,15 @@ func (a *analysis) server(s *telemetry.ModelServer) {
 			}
 			load = append(load, show(g.Name()+" utilization", g.Busy(), "%"))
 		}
+	}
+	preempting := has(s.PreemptionsPerMin, 0.1)
+	if has(s.KVCachePct, kvCacheFull) && (waiting || preempting) || preempting && waiting {
+		a.add("kv_cache_exhausted", Warning, "high", s.Name(), "The KV cache is full, so requests wait or are evicted and recomputed.",
+			"Add replicas, or free cache space: shorter maximum context, a quantized model, a higher GPU memory fraction, or tensor parallelism over more GPUs.", load...)
+		return
+	}
+	if !waiting {
+		return
 	}
 	switch {
 	case busiest == nil:

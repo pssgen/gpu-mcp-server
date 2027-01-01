@@ -11,13 +11,16 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
+	"unicode"
 
-	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/pssgen/gpu-mcp-server/internal/agent"
 	"github.com/pssgen/gpu-mcp-server/internal/config"
+	"github.com/pssgen/gpu-mcp-server/internal/diagnose"
 	"github.com/pssgen/gpu-mcp-server/internal/server"
 	"github.com/pssgen/gpu-mcp-server/internal/telemetry"
 )
@@ -44,7 +47,7 @@ func run(args []string) error {
 	}
 	collector := &telemetry.Collector{}
 	if cfg.NvidiaSMI != "" {
-		collector.SMI = &telemetry.SMI{Path: cfg.NvidiaSMI, ProcRoot: cfg.ProcRoot}
+		collector.SMI = &telemetry.SMI{Path: cfg.NvidiaSMI, ProcRoot: "/proc"}
 	}
 	if cfg.PrometheusURL != "" {
 		if collector.Prom, err = telemetry.NewProm(cfg.PrometheusURL, cfg.PrometheusTokenFile); err != nil {
@@ -55,17 +58,7 @@ func run(args []string) error {
 	defer stop()
 
 	if cfg.Diagnose {
-		if collector.SMI == nil && collector.Prom == nil {
-			return telemetry.ErrNoSource
-		}
-		s := server.New(collector, cfg, version, slog.New(slog.DiscardHandler))
-		report, err := agent.Run(ctx, anthropic.NewClient(), s,
-			agent.Options{Model: cfg.Model, Effort: cfg.Effort, MaxTurns: cfg.MaxTurns, Question: cfg.Question}, os.Stderr)
-		if err != nil {
-			return err
-		}
-		fmt.Println(report)
-		return nil
+		return report(ctx, cfg, collector)
 	}
 
 	// Stdout belongs to the protocol, so every log line goes to stderr.
@@ -79,4 +72,41 @@ func run(args []string) error {
 		return nil
 	}
 	return err
+}
+
+// report prints the rule-based report, or an investigation by a model.
+func report(ctx context.Context, cfg config.Config, c *telemetry.Collector) error {
+	if c.SMI == nil && c.Prom == nil {
+		return telemetry.ErrNoSource
+	}
+	var out strings.Builder
+	if cfg.Model == "" {
+		ctx, cancel := context.WithTimeout(ctx, server.Timeout)
+		defer cancel()
+		s, err := c.Snapshot(ctx, telemetry.Filter{Window: 5 * time.Minute})
+		if err != nil {
+			return err
+		}
+		diagnose.Analyze(s).WriteText(&out, len(s.GPUs), s.Gaps)
+	} else {
+		model, err := agent.NewModel(ctx, cfg.Model, cfg.BaseURL, cfg.APIKeyFile)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Investigating with %s\n", model)
+		text, err := agent.Run(ctx, model, server.New(c, cfg, version, slog.New(slog.DiscardHandler)), cfg.Question, os.Stderr)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr)
+		out.WriteString(text + "\n")
+	}
+	// Workload names reach this text, so keep control codes off the terminal.
+	fmt.Print(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, out.String()))
+	return nil
 }

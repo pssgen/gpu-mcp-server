@@ -23,7 +23,7 @@ type Collector struct {
 }
 
 // ErrNoSource is returned when nothing is configured that could answer.
-var ErrNoSource = errors.New("no telemetry source is available: nvidia-smi was not found on this host and --prometheus-url is not set")
+var ErrNoSource = errors.New("no telemetry source is available: nvidia-smi was not found on this host and Prometheus is not configured (--prometheus-url)")
 
 var errNeedsProm = errors.New("this needs Prometheus; start the server with --prometheus-url")
 

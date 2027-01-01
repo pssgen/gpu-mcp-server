@@ -93,3 +93,13 @@ func TestMissingDataIsNotHealthy(t *testing.T) {
 		t.Errorf("verdict = %q", r.Verdict)
 	}
 }
+
+func TestWriteText(t *testing.T) {
+	var b strings.Builder
+	Analyze(&telemetry.Snapshot{GPUs: []telemetry.GPU{{Index: "0", Node: "n", UUID: "u", UtilPct: f(95), ThermalThrottlePct: f(30)}}}).WriteText(&b, 1, []string{"a gap"})
+	for _, want := range []string{"1 problem on 1 GPU\n", "WARNING   GPU 0 on n", "30%", "Not checked", "a gap"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, b.String())
+		}
+	}
+}

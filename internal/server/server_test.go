@@ -4,7 +4,6 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -14,7 +13,6 @@ import (
 
 func connect(t *testing.T, cfg config.Config) *mcp.ClientSession {
 	t.Helper()
-	cfg.RequestTimeout = 5 * time.Second
 	p, err := telemetry.NewProm("http://127.0.0.1:1", "")
 	if err != nil {
 		t.Fatal(err)
