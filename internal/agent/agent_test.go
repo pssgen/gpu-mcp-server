@@ -64,7 +64,7 @@ func investigate(t *testing.T, anthropic bool, replies ...reply) (r result) {
 	prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		result := ""
 		if strings.Contains(req.FormValue("query"), "DCGM_FI_DEV_GPU_UTIL{") {
-			result = `{"metric":{"UUID":"GPU-1","gpu":"0","Hostname":"node-a"},"value":[1,"71.4"]}`
+			result = `{"metric":{"UUID":"GPU-1","gpu":"0","Hostname":"node-a","gpu_mcp_signal":"util"},"value":[1,"71.4"]}`
 		}
 		_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[`+result+`]}}`)
 	}))

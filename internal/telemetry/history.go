@@ -202,20 +202,28 @@ func (c *Collector) Check(ctx context.Context, window time.Duration) ([]SourceSt
 	if c.Prom == nil {
 		return append(sources, SourceStatus{sourceProm, false, "--prometheus-url is not set; container, model serving and history tools are unavailable"}), nil
 	}
+	groups := []struct {
+		name    string
+		signals []signal
+	}{{"gpu", gpuSignals}, {"container", containerSignals}, {"vllm", serverSignals["vllm"]}, {"sglang", serverSignals["sglang"]}}
+	var counted []signal
+	for _, group := range groups {
+		for _, s := range group.signals {
+			counted = append(counted, signal{key: group.name + "/" + s.key, exprs: []string{"count(" + s.expr("", window) + ")"}})
+		}
+	}
+	samples, err := c.Prom.queryAll(ctx, counted, "", window)
+	if err != nil {
+		return append(sources, SourceStatus{sourceProm, false, err.Error()}), nil
+	}
+	counts := map[string]int{}
+	for _, s := range samples {
+		counts[s.key] = int(s.Value)
+	}
 	var coverage []Coverage
-	groups := map[string][]signal{"gpu": gpuSignals, "container": containerSignals, "vllm": serverSignals["vllm"], "sglang": serverSignals["sglang"]}
-	for _, group := range []string{"gpu", "container", "vllm", "sglang"} {
-		counts := map[string]int{}
-		counted := make([]signal, len(groups[group]))
-		for i, s := range groups[group] {
-			counted[i] = signal{key: s.key, exprs: []string{"count(" + s.expr("", window) + ")"}}
-		}
-		err := c.Prom.queryAll(ctx, counted, "", window, func(key string, s *model.Sample) { counts[key] = int(s.Value) })
-		if err != nil {
-			return append(sources, SourceStatus{sourceProm, false, err.Error()}), coverage
-		}
-		for _, s := range groups[group] {
-			coverage = append(coverage, Coverage{group, s.what, counts[s.key]})
+	for _, group := range groups {
+		for _, s := range group.signals {
+			coverage = append(coverage, Coverage{group.name, s.what, counts[group.name+"/"+s.key]})
 		}
 	}
 	return append(sources, SourceStatus{sourceProm, true, "reachable"}), coverage

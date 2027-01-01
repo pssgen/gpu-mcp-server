@@ -43,6 +43,7 @@ func (c *Collector) Snapshot(ctx context.Context, f Filter) (*Snapshot, error) {
 	if c.Prom == nil {
 		samples = 3 // without history, smooth over a few seconds instead
 	}
+	servers := c.readServers(ctx, f)
 	gpus, procs, gaps, err := c.gpus(ctx, f, samples)
 	if err != nil {
 		return nil, err
@@ -55,7 +56,7 @@ func (c *Collector) Snapshot(ctx context.Context, f Filter) (*Snapshot, error) {
 	if s.Containers, err = c.containersOf(ctx, f, gpus); err != nil {
 		s.Gaps = append(s.Gaps, "Container metrics unavailable: "+err.Error())
 	}
-	if s.Servers, err = c.serversOf(ctx, f, gpus); err != nil {
+	if s.Servers, err = linkServers(servers, f, gpus); err != nil {
 		s.Gaps = append(s.Gaps, "Model serving metrics unavailable: "+err.Error())
 	}
 	return s, nil
@@ -72,8 +73,16 @@ func (c *Collector) Processes(ctx context.Context, f Filter) ([]Process, []strin
 	if c.SMI == nil {
 		return nil, nil, errors.New("process information needs nvidia-smi on the host this server runs on; DCGM and Prometheus do not report processes")
 	}
-	_, procs, gaps, err := c.gpus(ctx, f, 1)
-	return procs, gaps, err
+	local, procs, err := c.SMI.Read(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var gaps []string
+	c.nameContainers(ctx, procs, &gaps)
+	procs = slices.DeleteFunc(procs, func(p Process) bool {
+		return !slices.ContainsFunc(local, func(g GPU) bool { return g.UUID == p.GPUUUID && f.matchGPU(&g) })
+	})
+	return procs, gaps, nil
 }
 
 // Containers reports container resource use. Unless all is set, only
@@ -105,6 +114,7 @@ func (c *Collector) Servers(ctx context.Context, f Filter) ([]ModelServer, []str
 	if c.Prom == nil {
 		return nil, nil, errNeedsProm
 	}
+	servers := c.readServers(ctx, f)
 	gpus, gaps, err := c.GPUs(ctx, f.withoutPod())
 	if err != nil {
 		if f.scopedToGPU() {
@@ -112,7 +122,7 @@ func (c *Collector) Servers(ctx context.Context, f Filter) ([]ModelServer, []str
 		}
 		gaps = append(gaps, "GPU data unavailable, so endpoints cannot be linked to GPUs: "+err.Error())
 	}
-	out, err := c.serversOf(ctx, f, gpus)
+	out, err := linkServers(servers, f, gpus)
 	return out, gaps, err
 }
 
@@ -129,6 +139,11 @@ func (c *Collector) gpus(ctx context.Context, f Filter, samples int) ([]GPU, []P
 	var failures []error
 	byKey := map[string]*GPU{}
 	var procs []Process
+	// Prometheus answers while nvidia-smi runs.
+	dcgm := func() ([]tagged, error) { return nil, nil }
+	if c.Prom != nil {
+		dcgm = inBackground(func() ([]tagged, error) { return c.Prom.queryAll(ctx, gpuSignals, "", f.Window) })
+	}
 	if c.SMI != nil {
 		local, p, err := c.sampleSMI(ctx, samples)
 		if err != nil {
@@ -145,10 +160,10 @@ func (c *Collector) gpus(ctx context.Context, f Filter, samples int) ([]GPU, []P
 			}
 		}
 	}
-	if c.Prom != nil {
-		if err := c.overlayDCGM(ctx, f, byKey); err != nil {
-			failures = append(failures, err)
-		}
+	if samples, err := dcgm(); err != nil {
+		failures = append(failures, err)
+	} else if c.Prom != nil {
+		overlayDCGM(samples, byKey)
 	}
 	if len(byKey) == 0 && len(failures) > 0 {
 		return nil, nil, nil, errors.Join(failures...)
@@ -173,6 +188,21 @@ func (c *Collector) gpus(ctx context.Context, f Filter, samples int) ([]GPU, []P
 		return (f.Namespace != "" || f.Pod != "") && (p.Container == nil || !f.matchRef(*p.Container))
 	})
 	return gpus, procs, gaps, nil
+}
+
+// inBackground starts f and returns a function that waits for its result.
+func inBackground[T any](f func() (T, error)) func() (T, error) {
+	var v T
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		v, err = f()
+	}()
+	return func() (T, error) {
+		<-done
+		return v, err
+	}
 }
 
 func gpuKey(uuid, mig string) string { return uuid + "/" + mig }
@@ -272,11 +302,11 @@ func (c *Collector) nameContainers(ctx context.Context, procs []Process, gaps *[
 
 // overlayDCGM adds Prometheus data to the GPUs in byKey, and any GPU on
 // other hosts.
-func (c *Collector) overlayDCGM(ctx context.Context, f Filter, byKey map[string]*GPU) error {
+func overlayDCGM(samples []tagged, byKey map[string]*GPU) {
 	free, reserved := map[string]float64{}, map[string]float64{}
 	seen := map[string]bool{} // key and signal already set, by GPU
-	err := c.Prom.queryAll(ctx, gpuSignals, "", f.Window, func(signal string, s *model.Sample) {
-		m := s.Metric
+	for _, s := range samples {
+		signal, m := s.key, s.Metric
 		uuid := label(m, "UUID", "uuid")
 		node := label(m, "Hostname", "node", "instance")
 		if uuid == "" {
@@ -350,9 +380,6 @@ func (c *Collector) overlayDCGM(ctx context.Context, f Filter, byKey map[string]
 		case "row_remap_failed":
 			g.RowRemapFailed = ptr(s.Value > 0 || g.RowRemapFailed != nil && *g.RowRemapFailed)
 		}
-	})
-	if err != nil {
-		return err
 	}
 	for key, g := range byKey {
 		if fr, ok := free[key]; ok && g.MemoryTotalMiB == nil && g.MemoryUsedMiB != nil {
@@ -360,7 +387,6 @@ func (c *Collector) overlayDCGM(ctx context.Context, f Filter, byKey map[string]
 		}
 		g.MemoryUsedPct = pct(g.MemoryUsedMiB, g.MemoryTotalMiB)
 	}
-	return nil
 }
 
 // clockReasons decodes NVML's clock event reason bitmask with the names
@@ -447,14 +473,18 @@ func (c *Collector) containers(ctx context.Context, f Filter, refs []ContainerRe
 	}
 	found := map[string]*Container{}
 	for _, sel := range selectors {
-		err := c.Prom.queryAll(ctx, containerSignals, sel, f.Window, func(signal string, s *model.Sample) {
+		samples, err := c.Prom.queryAll(ctx, containerSignals, sel, f.Window)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range samples {
 			ref := containerRef(s.Metric)
 			// In Kubernetes a series without a container name is the pod's sandbox.
 			if s.Metric["pod"] != "" && s.Metric["container"] == "" || ref.Container == "" {
-				return
+				continue
 			}
 			if refs != nil && !slices.ContainsFunc(refs, ref.Matches) {
-				return
+				continue
 			}
 			node := label(s.Metric, "node", "instance")
 			key := ref.String() + "@" + node
@@ -469,7 +499,7 @@ func (c *Collector) containers(ctx context.Context, f Filter, refs []ContainerRe
 			if *v <= 0 || *v > 1<<40 {
 				limit = nil
 			}
-			switch signal {
+			switch s.key {
 			case "cpu":
 				k.CPUCores = v
 			case "cpu_limit":
@@ -485,9 +515,6 @@ func (c *Collector) containers(ctx context.Context, f Filter, refs []ContainerRe
 			case "disk_read":
 				k.DiskReadMBPerSec = v
 			}
-		})
-		if err != nil {
-			return nil, err
 		}
 	}
 	out := make([]Container, 0, len(found))
@@ -502,31 +529,57 @@ func (c *Collector) containers(ctx context.Context, f Filter, refs []ContainerRe
 	return out, nil
 }
 
-// serversOf reports the serving endpoints that match f. When f names a GPU or
-// node, only endpoints linked to the given GPUs are included.
-func (c *Collector) serversOf(ctx context.Context, f Filter, gpus []GPU) ([]ModelServer, error) {
-	found := map[string]*ModelServer{}
-	for engine, signals := range serverSignals {
-		err := c.Prom.queryAll(ctx, signals, matcher("namespace", f.Namespace)+matcher("pod", f.Pod), f.Window, func(signal string, s *model.Sample) {
-			m := s.Metric
-			key := engine + m.String()
-			x := found[key]
-			if x == nil {
-				x = &ModelServer{Engine: engine, Model: string(m["model_name"]), Instance: string(m["instance"]), Job: string(m["job"]),
-					ContainerRef: ContainerRef{string(m["namespace"]), string(m["pod"]), string(m["container"])}}
-				found[key] = x
-			}
-			dst := map[string]**float64{
-				"running": &x.Running, "waiting": &x.Waiting, "waiting_max": &x.WaitingMax, "kv_cache": &x.KVCachePct,
-				"preemptions": &x.PreemptionsPerMin, "requests": &x.RequestsPerSec, "prompt_tokens": &x.PromptTokensPerS,
-				"output_tokens": &x.OutputTokensPerS, "ttft_p50": &x.TTFTP50Ms, "ttft_p95": &x.TTFTP95Ms,
-				"itl_p95": &x.ITLP95Ms, "queue_p95": &x.QueueP95Ms, "e2e_p95": &x.E2EP95Ms,
-			}[signal]
-			*dst = round(float64(s.Value))
-		})
-		if err != nil {
-			return nil, err
+// readServers starts reading the serving endpoints in f's namespace and pod.
+// The result waits for them.
+func (c *Collector) readServers(ctx context.Context, f Filter) func() ([]ModelServer, error) {
+	if c.Prom == nil {
+		return func() ([]ModelServer, error) { return nil, nil }
+	}
+	return inBackground(func() ([]ModelServer, error) {
+		results := make(map[string]func() ([]tagged, error))
+		for engine, signals := range serverSignals {
+			results[engine] = inBackground(func() ([]tagged, error) {
+				return c.Prom.queryAll(ctx, signals, matcher("namespace", f.Namespace)+matcher("pod", f.Pod), f.Window)
+			})
 		}
+		found := map[string]*ModelServer{}
+		for engine, wait := range results {
+			samples, err := wait()
+			if err != nil {
+				return nil, err
+			}
+			for _, s := range samples {
+				m := s.Metric
+				key := engine + m.String()
+				x := found[key]
+				if x == nil {
+					x = &ModelServer{Engine: engine, Model: string(m["model_name"]), Instance: string(m["instance"]), Job: string(m["job"]),
+						ContainerRef: ContainerRef{string(m["namespace"]), string(m["pod"]), string(m["container"])}}
+					found[key] = x
+				}
+				dst := map[string]**float64{
+					"running": &x.Running, "waiting": &x.Waiting, "waiting_max": &x.WaitingMax, "kv_cache": &x.KVCachePct,
+					"preemptions": &x.PreemptionsPerMin, "requests": &x.RequestsPerSec, "prompt_tokens": &x.PromptTokensPerS,
+					"output_tokens": &x.OutputTokensPerS, "ttft_p50": &x.TTFTP50Ms, "ttft_p95": &x.TTFTP95Ms,
+					"itl_p95": &x.ITLP95Ms, "queue_p95": &x.QueueP95Ms, "e2e_p95": &x.E2EP95Ms,
+				}[s.key]
+				*dst = round(float64(s.Value))
+			}
+		}
+		var out []ModelServer
+		for _, x := range found {
+			out = append(out, *x)
+		}
+		return out, nil
+	})
+}
+
+// linkServers waits for the endpoints and finds the GPUs behind them. When f
+// names a GPU or node, only endpoints linked to the given GPUs are included.
+func linkServers(servers func() ([]ModelServer, error), f Filter, gpus []GPU) ([]ModelServer, error) {
+	found, err := servers()
+	if err != nil {
+		return nil, err
 	}
 	out := make([]ModelServer, 0, len(found))
 	for _, x := range found {
@@ -541,7 +594,7 @@ func (c *Collector) serversOf(ctx context.Context, f Filter, gpus []GPU) ([]Mode
 		if f.scopedToGPU() && len(x.GPUs) == 0 {
 			continue
 		}
-		out = append(out, *x)
+		out = append(out, x)
 	}
 	slices.SortFunc(out, func(a, b ModelServer) int {
 		return cmp.Or(cmp.Compare(a.Name(), b.Name()), cmp.Compare(a.Instance, b.Instance))

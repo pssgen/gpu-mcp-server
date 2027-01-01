@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -62,7 +63,8 @@ func (m *Model) runChat(ctx context.Context, t task) (string, error) {
 		}
 		req.Tools = append(req.Tools, chatTool{"function", chatFunction{tool.Name, tool.Description, params}})
 	}
-	for range maxTurns {
+	for n := range maxTurns {
+		t.round(n + 1)
 		var resp chatResponse
 		if err := m.call(ctx, http.MethodPost, "/chat/completions", req, &resp); err != nil {
 			return "", err
@@ -99,9 +101,15 @@ func (m *Model) runChat(ctx context.Context, t task) (string, error) {
 			}
 		}
 		req.Messages = append(req.Messages, echo)
-		for _, c := range calls {
-			req.Messages = append(req.Messages, map[string]string{"role": "tool", "tool_call_id": c.ID, "content": runTool(ctx, t.session, c.Function.Name, c.Function.Arguments)})
+		results := make([]any, len(calls))
+		var wg sync.WaitGroup
+		for i, c := range calls {
+			wg.Go(func() {
+				results[i] = map[string]string{"role": "tool", "tool_call_id": c.ID, "content": runTool(ctx, t.session, c.Function.Name, c.Function.Arguments)}
+			})
 		}
+		wg.Wait()
+		req.Messages = append(req.Messages, results...)
 	}
 	return "", errTurns
 }

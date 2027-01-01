@@ -38,7 +38,19 @@ func (m *Model) runAnthropic(ctx context.Context, t task) (string, error) {
 		}
 	}
 	runner := client.Beta.Messages.NewToolRunner(tools, anthropic.BetaToolRunnerParams{BetaMessageNewParams: params, MaxIterations: maxTurns})
-	msg, err := runner.RunToCompletion(ctx)
+	var msg *anthropic.BetaMessage
+	for n := 1; ; n++ {
+		if n <= maxTurns {
+			t.round(n)
+		}
+		var next *anthropic.BetaMessage
+		if next, err = runner.NextMessage(ctx); next == nil || err != nil {
+			break
+		}
+		if msg = next; msg.StopReason != anthropic.BetaStopReasonToolUse && msg.StopReason != anthropic.BetaStopReasonPauseTurn {
+			break
+		}
+	}
 	if err != nil {
 		var api *anthropic.Error
 		if errors.As(err, &api) {

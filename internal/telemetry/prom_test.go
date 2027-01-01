@@ -16,18 +16,24 @@ func fakeProm(t *testing.T, samples map[string][]map[string]string) *Prom {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		result := []any{}
-		for name, series := range samples {
-			if !strings.Contains(r.FormValue("query"), name+"{") {
-				continue
-			}
-			for _, s := range series {
-				labels := map[string]string{}
-				for k, v := range s {
-					if k != "value" {
-						labels[k] = v
-					}
+		// Each signal of a combined query is one label_replace call.
+		for _, part := range strings.Split(r.FormValue("query"), "label_replace(") {
+			for name, series := range samples {
+				if !strings.Contains(part, name+"{") {
+					continue
 				}
-				result = append(result, map[string]any{"metric": labels, "value": []any{1, s["value"]}})
+				for _, s := range series {
+					labels := map[string]string{}
+					if _, tag, ok := strings.Cut(part, `"`+signalLabel+`", "`); ok {
+						labels[signalLabel], _, _ = strings.Cut(tag, `"`)
+					}
+					for k, v := range s {
+						if k != "value" {
+							labels[k] = v
+						}
+					}
+					result = append(result, map[string]any{"metric": labels, "value": []any{1, s["value"]}})
+				}
 			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": result}})

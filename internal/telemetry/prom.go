@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,26 +101,47 @@ func (s signal) expr(matchers string, window time.Duration) string {
 	return strings.Join(parts, " or ")
 }
 
-// queryAll evaluates every signal and hands each sample to use, one at a time.
-func (p *Prom) queryAll(ctx context.Context, signals []signal, matchers string, window time.Duration, use func(key string, s *model.Sample)) error {
-	results := make([]model.Vector, len(signals))
+// tagged is a sample together with the signal it belongs to.
+type tagged struct {
+	key string
+	*model.Sample
+}
+
+const (
+	signalLabel = "gpu_mcp_signal"
+	// Enough to save most round trips, yet small enough to let Prometheus
+	// work in parallel and to stay clear of its limits for a single query.
+	signalsPerQuery = 7
+)
+
+// queryAll evaluates every signal. Several share one request: each result
+// carries its signal in an extra label, which is removed again here.
+func (p *Prom) queryAll(ctx context.Context, signals []signal, matchers string, window time.Duration) ([]tagged, error) {
+	groups := slices.Collect(slices.Chunk(signals, signalsPerQuery))
+	results := make([]model.Vector, len(groups))
 	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(8)
-	for i, s := range signals {
+	for i, group := range groups {
 		g.Go(func() (err error) {
-			results[i], err = p.Query(ctx, s.expr(matchers, window))
+			parts := make([]string, len(group))
+			for j, s := range group {
+				parts[j] = fmt.Sprintf(`label_replace(%s, "%s", "%s", "", "")`, s.expr(matchers, window), signalLabel, s.key)
+			}
+			results[i], err = p.Query(ctx, strings.Join(parts, " or "))
 			return err
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return err
+		return nil, err
 	}
-	for i, v := range results {
+	var out []tagged
+	for _, v := range results {
 		for _, s := range v {
-			use(signals[i].key, s)
+			key := string(s.Metric[signalLabel])
+			delete(s.Metric, signalLabel)
+			out = append(out, tagged{key, s})
 		}
 	}
-	return nil
+	return out, nil
 }
 
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
