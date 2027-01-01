@@ -164,15 +164,26 @@ func TestRejectedAnswers(t *testing.T) {
 
 func TestEvidence(t *testing.T) {
 	var e evidence
-	e.add(&mcp.CallToolResult{StructuredContent: map[string]any{"gpus": []any{map[string]any{"node": "gpu-node-7", "util_pct": 98.52, "index": "0"}},
+	e.add(&mcp.CallToolResult{StructuredContent: map[string]any{"gpus": []any{map[string]any{"node": "gpu-node-7", "util_pct": 98.52, "index": "0", "power_w": 100.0}},
 		"findings": []any{map[string]any{"evidence": []any{"temperature 91 C"}}}}})
 	for text, want := range map[string]bool{
-		"GPU-Node-7 is fine": true, "It runs at 98.52%": true, "about 99% busy": true, "it reached 91 C": true,
+		"GPU-Node-7 is fine": true, "It runs at 98.52% and 91 C": true, "99% busy at 91 C": true,
+		"an A100 runs at 91 C": false, "only 99 is not enough": false,
 		"GPU 0 is fine": false, generic: false, "": false,
 	} {
-		if got := e.supports(text); got != want {
+		if got := e.supports(text, "Is it slow?"); got != want {
 			t.Errorf("%q: %v, want %v", text, got, want)
 		}
+	}
+}
+
+// Repeating the question is not evidence.
+func TestEvidenceIgnoresQuestion(t *testing.T) {
+	var e evidence
+	e.add(&mcp.CallToolResult{StructuredContent: map[string]any{"node": "gpu-node-7", "util_pct": 98.0, "temperature_c": 91.0}})
+	q := "Why is gpu-node-7 at 98% and 91 C?"
+	if e.supports("gpu-node-7 is at 98% and 91 C because of its load.", q) {
+		t.Error("an echo of the question was accepted")
 	}
 }
 

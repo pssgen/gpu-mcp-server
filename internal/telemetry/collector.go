@@ -375,6 +375,16 @@ func overlayDCGM(samples []tagged, byKey map[string]*GPU) {
 			set(&g.PCIeTxMBps)
 		case "xid":
 			set(&g.LastXID)
+		case "xid_changed":
+			g.XIDChanged = ptr(s.Value > 0 || g.XIDChanged != nil && *g.XIDChanged)
+		case "pcie_gen":
+			set(&g.PCIeGen)
+		case "pcie_width":
+			set(&g.PCIeWidth)
+		case "pcie_max_gen":
+			set(&g.PCIeMaxGen)
+		case "pcie_max_width":
+			set(&g.PCIeMaxWidth)
 		case "ecc":
 			set(&g.ECCUncorrectable)
 		case "row_remap_failed":

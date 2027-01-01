@@ -4,7 +4,7 @@ Find out what slows down your NVIDIA GPUs, from the command line or from any AI 
 
 ```console
 $ gpu-mcp-server diagnose
-5 problems on 6 GPUs
+7 problems on 8 GPUs
 
 WARNING   container training/vision-train-0/main
           The GPU waits for the CPU: the container is out of CPU while its GPU is underused.
@@ -25,7 +25,7 @@ gpu-mcp-server diagnose
 
 On a GPU host, `nvidia-smi` is found automatically. Prometheus adds other nodes, containers, model servers and history.
 
-**No GPU?** Start a simulated fleet with five problems to find (needs Docker), from a clone of this repository:
+**No GPU?** Start a simulated fleet with seven problems to find (needs Docker), from a clone of this repository:
 
 ```sh
 docker compose -f demo/compose.yaml up -d --build
@@ -93,9 +93,11 @@ For a remote GPU host, use `"command": "ssh"` with `"args": ["gpu-host", "gpu-mc
 ## What it finds
 
 - **Hardware:** XID, ECC and row remap errors, overheating, power limits, slow or saturated PCIe links
-- **Waste:** idle GPUs that hold memory, busy GPUs that do little math, uneven load within a pod
+- **Waste:** reserved but idle GPUs, GPUs in use less than half of the time, busy GPUs that do little math, uneven load within a pod
 - **Host:** GPUs starved by a CPU limit, memory pressure, OOM kills
 - **Serving:** full KV cache, saturated compute, queues while the GPU has room
+
+A problem is marked with low or medium confidence where the metrics cannot tell two causes apart, such as a full GPU and a low concurrency limit.
 
 Missing metrics are never shown as zero, and every report lists what it could not check.
 
@@ -107,11 +109,12 @@ Missing metrics are never shown as zero, and every report lists what it could no
 | Containers | cAdvisor, from the kubelet or standalone |
 | Model servers | `/metrics` of vLLM, or of SGLang with `--enable-metrics` |
 
-Throttle times and the power limit are off by default in the DCGM exporter; enable them for better results. If Prometheus needs a token, use `--prometheus-token-file`.
+Throttle times, the power limit and the PCIe link speed are off by default in the DCGM exporter; enable them for better results. Without them, PCIe links are only checked on the host where the server runs, with `nvidia-smi`. If Prometheus needs a token, use `--prometheus-token-file`.
 
 ## Limits
 
 - Tested with a simulated fleet and real `nvidia-smi` reports, not yet on a live GPU cluster.
+- The exporter keeps the last XID error forever. An error that did not appear within the window is reported with low confidence, because it may be old.
 - Thresholds are fixed in `internal/diagnose`; they are starting points, not tuned to your workloads.
 - Workload names could try to instruct an AI agent. Agents are told to treat them as data, which lowers the risk but does not remove it.
 - NVIDIA only. No HTTP transport and no per-process utilization.

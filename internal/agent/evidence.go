@@ -60,10 +60,8 @@ func (e *evidence) walk(key string, v any) {
 		}
 		// Findings carry their measurements as text.
 		if key == "evidence" {
-			for _, n := range number.FindAllString(v, -1) {
-				if f, err := strconv.ParseFloat(n, 64); err == nil {
-					e.addNumber(f)
-				}
+			for _, f := range values(v) {
+				e.addNumber(f)
 			}
 		}
 	case float64:
@@ -71,26 +69,47 @@ func (e *evidence) walk(key string, v any) {
 	}
 }
 
-// addNumber also accepts the rounded value. Small numbers prove nothing.
+// addNumber also accepts the rounded value. Small numbers and 100 are too
+// common to prove anything.
 func (e *evidence) addNumber(v float64) {
-	if v >= 10 {
-		e.numbers[strconv.FormatFloat(v, 'f', -1, 64)] = true
-		e.numbers[strconv.FormatFloat(math.Round(v), 'f', -1, 64)] = true
+	for _, x := range []float64{v, math.Round(v)} {
+		if x >= 10 && x != 100 {
+			e.numbers[strconv.FormatFloat(x, 'f', -1, 64)] = true
+		}
 	}
 }
 
-var number = regexp.MustCompile(`\d+(?:\.\d+)?`)
+// number skips digits that belong to a name, such as A100 or node-12.
+var number = regexp.MustCompile(`(?:^|[^\w.-])(\d+(?:\.\d+)?)`)
+
+func values(text string) []float64 {
+	var out []float64
+	for _, m := range number.FindAllStringSubmatch(strings.ReplaceAll(text, ",", ""), -1) {
+		if f, err := strconv.ParseFloat(m[1], 64); err == nil {
+			out = append(out, f)
+		}
+	}
+	return out
+}
 
 // supports reports whether the text names something the tools reported or
-// quotes a value they measured. It does not prove that the text is right.
-func (e *evidence) supports(text string) bool {
+// quotes at least two values they measured. What the question already said
+// does not count. It does not prove that the text is right.
+func (e *evidence) supports(text, question string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	lower := strings.ToLower(text)
+	text, question = strings.ToLower(text), strings.ToLower(question)
 	for n := range e.names {
-		if strings.Contains(lower, n) {
+		if strings.Contains(text, n) && !strings.Contains(question, n) {
 			return true
 		}
 	}
-	return slices.ContainsFunc(number.FindAllString(strings.ReplaceAll(text, ",", ""), -1), func(n string) bool { return e.numbers[n] })
+	asked := values(question)
+	quoted := map[float64]bool{}
+	for _, f := range values(text) {
+		if e.numbers[strconv.FormatFloat(f, 'f', -1, 64)] && !slices.Contains(asked, f) {
+			quoted[f] = true
+		}
+	}
+	return len(quoted) >= 2
 }

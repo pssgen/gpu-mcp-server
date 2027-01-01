@@ -50,6 +50,7 @@ type GPU struct {
 	PCIeMaxWidth *float64 `json:"pcie_max_width,omitempty"`
 
 	LastXID          *float64 `json:"last_xid,omitempty" jsonschema:"last NVIDIA driver error code since the exporter started; not necessarily recent"`
+	XIDChanged       *bool    `json:"last_xid_changed_in_window,omitempty" jsonschema:"true if the code appeared within the window; false can also mean that the same error repeated"`
 	ECCUncorrectable *float64 `json:"ecc_uncorrectable,omitempty" jsonschema:"since the last driver load"`
 	RowRemapFailed   *bool    `json:"row_remap_failed,omitempty"`
 	RowRemapPending  *bool    `json:"row_remap_pending,omitempty"`

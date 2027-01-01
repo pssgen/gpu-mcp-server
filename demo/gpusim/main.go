@@ -39,8 +39,12 @@ var nodeA = []gpu{
 var nodeB = []gpu{
 	// A healthy model server.
 	{"0", "GPU-bbbbbbbb-0000-0000-0000-000000000000", "llm-prod", "sglang-qwen-0", 71, 38, 41, 70000, 62, 290, 1395, 0, 0},
-	// A free GPU with a memory error.
+	// A free GPU that had a memory error at some point.
 	{"1", "GPU-bbbbbbbb-0000-0000-0000-000000000001", "", "", 0, 0, 0, 0, 30, 58, 210, 0, 94},
+	// A pod that reserves a GPU and never uses it.
+	{"2", "GPU-bbbbbbbb-0000-0000-0000-000000000002", "research", "sandbox-0", 0, 0, 0, 450, 31, 57, 210, 0, 0},
+	// A training job that keeps its GPU waiting, for reasons no metric shows.
+	{"3", "GPU-bbbbbbbb-0000-0000-0000-000000000003", "training", "tabular-train-0", 31, 9, 11, 22000, 44, 120, 1395, 0, 0},
 }
 
 var start = time.Now()
@@ -89,6 +93,7 @@ func dcgm(w io.Writer, node string, gpus []gpu, current bool) {
 			{"DCGM_FI_DEV_GPU_TEMP", g.tempC}, {"DCGM_FI_DEV_POWER_USAGE", g.powerW}, {"DCGM_FI_DEV_SM_CLOCK", g.clockMHz},
 			{"DCGM_FI_PROF_PCIE_RX_BYTES", 9e8}, {"DCGM_FI_PROF_PCIE_TX_BYTES", 2e8},
 			{"DCGM_FI_DEV_XID_ERRORS", g.xid}, {"DCGM_FI_DEV_ROW_REMAP_FAILURE", 0},
+			{"DCGM_FI_DEV_PCIE_LINK_GEN", 4}, {"DCGM_FI_DEV_PCIE_MAX_LINK_GEN", 4}, {"DCGM_FI_DEV_PCIE_LINK_WIDTH", 16}, {"DCGM_FI_DEV_PCIE_MAX_LINK_WIDTH", 16},
 		}
 		if current {
 			samples = []sample{
@@ -118,6 +123,8 @@ func cadvisor(w io.Writer) {
 		{"training", "speech-train-0", 5.2, 16, 0, 24, 64},
 		{"research", "notebook-0", 0.01, 0, 0, 6, 0},
 		{"llm-prod", "sglang-qwen-0", 1.8, 8, 0, 18, 64},
+		{"research", "sandbox-0", 0.02, 2, 0, 1, 8},
+		{"training", "tabular-train-0", 1.1, 16, 0, 12, 64},
 		{"web", "frontend-0", 0.2, 1, 0, 0.3, 1}, // uses no GPU
 	} {
 		labels := fmt.Sprintf(`namespace=%q,pod=%q,container="main",name="k8s_%s",image="example/app:1",id="/kubepods/%s"`, c.namespace, c.pod, c.pod, c.pod)

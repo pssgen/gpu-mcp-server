@@ -29,7 +29,11 @@ func (r Report) WriteText(w io.Writer, gpus int, gaps []string) {
 		if f.Severity == Info {
 			label = "NOTE"
 		}
-		fmt.Fprintf(w, "\n%-9s %s\n          %s\n", label, f.Subject, f.Summary)
+		sure := ""
+		if f.Confidence != "high" {
+			sure = " (" + f.Confidence + " confidence)"
+		}
+		fmt.Fprintf(w, "\n%-9s %s%s\n          %s\n", label, f.Subject, sure, f.Summary)
 		fmt.Fprintf(w, "  Seen:   %s\n  Fix:    %s\n", strings.Join(f.Evidence, ", "), f.Recommendation)
 	}
 	if missing := append(append([]string{}, r.NotEvaluated...), gaps...); len(missing) > 0 {

@@ -79,6 +79,21 @@ func TestWorkloadLabels(t *testing.T) {
 	}
 }
 
+func TestRemotePCIeLink(t *testing.T) {
+	gpu := func(v string) []map[string]string {
+		return []map[string]string{{"UUID": "a", "Hostname": "far", "value": v}}
+	}
+	c := &Collector{Prom: fakeProm(t, map[string][]map[string]string{"DCGM_FI_DEV_PCIE_LINK_GEN": gpu("4"), "DCGM_FI_DEV_PCIE_MAX_LINK_GEN": gpu("4"),
+		"DCGM_FI_DEV_PCIE_LINK_WIDTH": gpu("8"), "DCGM_FI_DEV_PCIE_MAX_LINK_WIDTH": gpu("16")})}
+	gpus, _, err := c.GPUs(t.Context(), fiveMinutes)
+	if err != nil || len(gpus) != 1 {
+		t.Fatalf("%v %v", gpus, err)
+	}
+	want(t, "gen", gpus[0].PCIeGen, 4)
+	want(t, "width", gpus[0].PCIeWidth, 8)
+	want(t, "max width", gpus[0].PCIeMaxWidth, 16)
+}
+
 func TestContainerLimits(t *testing.T) {
 	main := func(v string) map[string]string {
 		return map[string]string{"namespace": "ml", "pod": "p", "container": "main", "value": v}

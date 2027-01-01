@@ -98,7 +98,7 @@ func Run(ctx context.Context, m *Model, s *mcp.Server, question string, progress
 	if text = strings.TrimSpace(text); text == "" {
 		return "", errors.New("the model gave no answer")
 	}
-	if !seen.supports(text) {
+	if !seen.supports(text, question) {
 		return "", fmt.Errorf("the answer of %s was discarded because it cites nothing from the telemetry; try a stronger model, or run diagnose without --model", m)
 	}
 	return text, nil

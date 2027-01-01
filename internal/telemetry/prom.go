@@ -168,6 +168,12 @@ var gpuSignals = []signal{
 	{"pcie_rx", "PCIe receive rate", []string{"avg_over_time(DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND{$sel}[$w]) / 1e6", "avg_over_time(DCGM_FI_PROF_PCIE_RX_BYTES{$sel}[$w]) / 1e6"}},
 	{"pcie_tx", "PCIe transmit rate", []string{"avg_over_time(DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND{$sel}[$w]) / 1e6", "avg_over_time(DCGM_FI_PROF_PCIE_TX_BYTES{$sel}[$w]) / 1e6"}},
 	{"xid", "driver errors (XID)", []string{"last_over_time(DCGM_FI_DEV_XID_ERROR{$sel}[$w]) * 1", "last_over_time(DCGM_FI_DEV_XID_ERRORS{$sel}[$w]) * 1"}},
+	// Newer exporters put the code in labels too, which would start a new series.
+	{"xid_changed", "time of driver errors", []string{"max without (err_code, err_msg) (last_over_time(DCGM_FI_DEV_XID_ERROR{$sel}[$w])) != bool max without (err_code, err_msg) (last_over_time(DCGM_FI_DEV_XID_ERROR{$sel}[$w] offset $w))", "max without (err_code, err_msg) (last_over_time(DCGM_FI_DEV_XID_ERRORS{$sel}[$w])) != bool max without (err_code, err_msg) (last_over_time(DCGM_FI_DEV_XID_ERRORS{$sel}[$w] offset $w))"}},
+	{"pcie_gen", "PCIe link generation", []string{"max_over_time(DCGM_FI_DEV_PCIE_LINK_GEN{$sel}[$w]) * 1"}},
+	{"pcie_width", "PCIe link width", []string{"last_over_time(DCGM_FI_DEV_PCIE_LINK_WIDTH{$sel}[$w]) * 1"}},
+	{"pcie_max_gen", "maximum PCIe link generation", []string{"last_over_time(DCGM_FI_DEV_PCIE_MAX_LINK_GEN{$sel}[$w]) * 1"}},
+	{"pcie_max_width", "maximum PCIe link width", []string{"last_over_time(DCGM_FI_DEV_PCIE_MAX_LINK_WIDTH{$sel}[$w]) * 1"}},
 	{"ecc", "uncorrectable ECC errors", []string{"last_over_time(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{$sel}[$w]) * 1"}},
 	{"row_remap_failed", "row remap failures", []string{"last_over_time(DCGM_FI_DEV_ROW_REMAP_FAILED{$sel}[$w]) * 1", "last_over_time(DCGM_FI_DEV_ROW_REMAP_FAILURE{$sel}[$w]) * 1"}},
 }

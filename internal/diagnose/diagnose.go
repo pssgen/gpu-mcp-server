@@ -20,6 +20,7 @@ const (
 	memoryFull       = 95.0
 	kvCacheFull      = 90.0
 	tensorLow        = 10.0
+	tensorHigh       = 50.0
 	dramLow          = 20.0
 	dramHigh         = 70.0 // about 80 is the most real workloads reach
 	cpuSaturated     = 90.0
@@ -62,17 +63,18 @@ type Report struct {
 
 // Analyze applies every rule to s.
 func Analyze(s *telemetry.Snapshot) Report {
-	a := &analysis{s: s}
+	a := &analysis{s: s, explained: map[string]bool{}}
 	for i := range s.Servers {
 		a.server(&s.Servers[i])
-	}
-	for i := range s.GPUs {
-		a.gpu(&s.GPUs[i])
 	}
 	for i := range s.Containers {
 		a.container(&s.Containers[i])
 	}
 	a.balance()
+	// Last, because the rules above may explain why a GPU has little to do.
+	for i := range s.GPUs {
+		a.gpu(&s.GPUs[i])
+	}
 
 	rank := func(f Finding) int {
 		return slices.Index([]Severity{Critical, Warning, Info}, f.Severity)*10 + slices.Index([]string{"high", "medium", "low"}, f.Confidence)
@@ -99,8 +101,9 @@ func Analyze(s *telemetry.Snapshot) Report {
 }
 
 type analysis struct {
-	s        *telemetry.Snapshot
-	findings []Finding
+	s         *telemetry.Snapshot
+	findings  []Finding
+	explained map[string]bool // GPUs, by UUID, whose low load has a finding
 }
 
 func (a *analysis) add(id string, sev Severity, confidence, subject, summary, recommendation string, evidence ...string) {
@@ -135,17 +138,12 @@ func (a *analysis) gpu(g *telemetry.GPU) {
 			servers = append(servers, &a.s.Servers[i])
 		}
 	}
-	occupied := has(g.MemoryUsedPct, idleMemory)
 	serving := slices.ContainsFunc(servers, func(s *telemetry.ModelServer) bool { return has(s.Running, 0.1) || has(s.Waiting, 0.1) })
 	// A MIG parent's memory and activity belong to its instances.
 	if g.MIGEnabled {
 		return
 	}
-	if occupied && busy != nil && *busy <= busyIdle && !serving {
-		a.add("idle_allocation", Warning, "high", name, "GPU memory is allocated but the GPU does almost no work.",
-			"Stop or scale down the workload, or share the GPU with MIG or time-slicing. First check its history: it may just be between jobs.",
-			show("utilization", busy, "%"), show("memory used", g.MemoryUsedPct, "%"), users(g))
-	}
+	a.load(g, busy, serving)
 	// Inference engines reserve most memory up front, so only the KV cache
 	// says whether they are short of it.
 	if has(g.MemoryUsedPct, memoryFull) && len(servers) == 0 {
@@ -167,6 +165,35 @@ func (a *analysis) gpu(g *telemetry.GPU) {
 	}
 }
 
+// load looks for GPUs that are held but do little.
+func (a *analysis) load(g *telemetry.GPU, busy *float64, serving bool) {
+	if busy == nil || *busy >= busyLow || a.explained[g.UUID] {
+		return
+	}
+	// A container reserves the GPU even if it never touches its memory.
+	held := has(g.MemoryUsedPct, idleMemory) || len(g.Containers) > 0 || slices.ContainsFunc(a.s.Processes, func(p telemetry.Process) bool {
+		return p.GPUUUID == g.UUID && p.MIGInstance == g.MIGInstance && strings.Contains(p.Type, "C")
+	})
+	evidence := []string{show("utilization", busy, "%"), show("tensor cores active", g.TensorActive, "%"), show("memory used", g.MemoryUsedPct, "%"), users(g)}
+	switch {
+	case serving:
+		a.add("light_load", Info, "medium", g.Name(), "The model server has spare capacity: requests are being served and none are queuing.",
+			"Nothing is wrong. To save GPUs, share this one, or use fewer replicas if traffic stays this low.", evidence...)
+	case *busy <= busyIdle && held:
+		a.add("idle_allocation", Warning, "medium", g.Name(), "The GPU is reserved but does almost no work.",
+			"Stop or scale down the workload, or share the GPU with MIG or time-slicing. First check its history: it may just be starting or between jobs.", evidence...)
+	case *busy > busyIdle:
+		for i := range a.s.Containers {
+			if c := &a.s.Containers[i]; slices.Contains(c.GPUs, g.UUID) {
+				evidence = append(evidence, show("container CPU", c.CPUCores, " cores"), show("container CPU used", c.CPULimitPct, "% of limit"), show("disk reads", c.DiskReadMBPerSec, " MB/s"))
+			}
+		}
+		evidence = append(evidence, show("host to GPU", g.PCIeRxMBps, " MB/s"))
+		a.add("gpu_underused", Warning, "medium", g.Name(), "The GPU is idle for more than half of the time. The available metrics do not show why.",
+			"Profile the workload for time spent outside the GPU. Common causes are slow data loading (storage, or a single busy CPU thread, which an average hides), small batches, and waiting for other workers.", evidence...)
+	}
+}
+
 func users(g *telemetry.GPU) string {
 	var names []string
 	for _, r := range g.Containers {
@@ -178,16 +205,30 @@ func users(g *telemetry.GPU) string {
 	return "used by " + strings.Join(names, ", ")
 }
 
-// xids holds the driver errors that point at the GPU or its link. Others,
-// such as 13, 31 and 43, usually come from the application.
-var xids = map[int]string{
-	48: "double-bit ECC error", 62: "internal micro-controller halt", 63: "memory row remapping event", 64: "memory row remapping failure",
-	74: "NVLink error", 79: "GPU has fallen off the bus", 92: "high single-bit ECC error rate", 94: "contained ECC error",
-	95: "uncontained ECC error", 119: "GSP firmware timeout", 120: "GSP firmware error",
+const drain = "Drain the GPU, reset it or reboot the node, and run dcgmi diag -r 3. Contact the vendor if the error returns."
+
+// xids holds the driver errors that point at the GPU or its link, with the
+// actions of NVIDIA's XID catalog. Others, such as 13, 31 and 43, usually
+// come from the application.
+var xids = map[int]struct {
+	what     string
+	severity Severity
+	action   string
+}{
+	48:  {"double-bit ECC error", Critical, drain},
+	62:  {"internal micro-controller halt", Critical, drain},
+	63:  {"a faulty memory row is being remapped", Warning, "Reset the GPU at the next opportunity so that the remap takes effect. The GPU does not need to be exchanged for this."},
+	64:  {"memory row remapping failure", Critical, drain},
+	74:  {"NVLink error", Warning, "Check nvidia-smi nvlink and the GPU at the other end, which may be the cause. Contact the vendor if it returns."},
+	79:  {"GPU has fallen off the bus", Critical, "Drain and reboot the node, and check the GPU's seating, power and PCIe slot. Contact the vendor if it returns."},
+	92:  {"high single-bit ECC error rate", Warning, "These errors were corrected. Contact the vendor if it returns."},
+	94:  {"contained memory error", Warning, "Restart the application that hit the error; others are not affected. Reset the GPU when convenient."},
+	95:  {"uncontained memory error", Critical, drain},
+	119: {"GSP firmware timeout", Critical, "Drain and reset the GPU. If it returns, update the driver and report it to NVIDIA."},
+	120: {"GSP firmware error", Critical, "Drain and reset the GPU. If it returns, update the driver and report it to NVIDIA."},
 }
 
 func (a *analysis) hardware(g *telemetry.GPU) {
-	const drain = "Drain the GPU, reset it or reboot the node, and run dcgmi diag -r 3. Replace it if the error returns."
 	if g.RowRemapFailed != nil && *g.RowRemapFailed {
 		a.add("gpu_memory_defect", Critical, "high", g.Name(), "The GPU could not remap a faulty memory row.", drain, "row remap failure flag is set")
 	}
@@ -200,15 +241,31 @@ func (a *analysis) hardware(g *telemetry.GPU) {
 	if g.RecoveryAction != "" {
 		a.add("recovery_required", Critical, "high", g.Name(), "The driver asks for a recovery action.", "Drain the GPU and perform the action the driver names.", "recovery action: "+g.RecoveryAction)
 	}
-	if g.LastXID != nil && *g.LastXID > 0 {
-		code := int(*g.LastXID)
-		evidence := fmt.Sprintf("last XID %d; the exporter keeps the last code, so it may be old", code)
-		if what, ok := xids[code]; ok {
-			a.add("xid_hardware", Critical, "medium", g.Name(), "The driver reported a hardware-related error: "+what+".", drain+" Check the time of the error in the kernel log (dmesg | grep -i xid).", evidence)
-		} else {
-			a.add("xid_error", Warning, "low", g.Name(), "The driver reported an error that often comes from the application.", "Look up the code in NVIDIA's XID documentation and match its time in the kernel log with application crashes.", evidence)
-		}
+	if has(g.LastXID, 1) {
+		a.xid(g, int(*g.LastXID))
 	}
+}
+
+// xid rates the last driver error. The exporter keeps the last code forever,
+// so an error that is not known to be new is never critical.
+func (a *analysis) xid(g *telemetry.GPU, code int) {
+	const when = " First find out when it happened, in the kernel log (dmesg -T | grep -i xid)."
+	recent := g.XIDChanged != nil && *g.XIDChanged
+	evidence := fmt.Sprintf("last XID %d, which appeared within the window", code)
+	if !recent {
+		evidence = fmt.Sprintf("last XID %d; the exporter keeps the last code, so it may be old and already resolved", code)
+	}
+	x, hardware := xids[code]
+	if !hardware {
+		a.add("xid_error", Warning, "low", g.Name(), fmt.Sprintf("The driver reported XID %d, which is often caused by the application.", code),
+			"Look up the code in NVIDIA's XID catalog and compare its time in the kernel log (dmesg -T | grep -i xid) with application crashes.", evidence)
+		return
+	}
+	if recent {
+		a.add("xid_hardware", x.severity, "high", g.Name(), "The driver just reported an error: "+x.what+".", x.action, evidence)
+		return
+	}
+	a.add("xid_hardware", Warning, "low", g.Name(), "The driver reported an error at some point: "+x.what+".", "If it is recent: "+x.action+when, evidence)
 }
 
 func (a *analysis) clocks(g *telemetry.GPU, busy *float64) {
@@ -262,6 +319,7 @@ func (a *analysis) pcie(g *telemetry.GPU, busy *float64) {
 	narrow := g.PCIeWidth != nil && g.PCIeMaxWidth != nil && *g.PCIeWidth < *g.PCIeMaxWidth
 	slow := has(busy, busyLow) && g.PCIeGen != nil && g.PCIeMaxGen != nil && *g.PCIeGen < *g.PCIeMaxGen
 	if narrow || slow {
+		a.explained[g.UUID] = has(busy, busyIdle) // it cannot explain no load at all
 		a.add("pcie_degraded", Warning, "medium", g.Name(), "The PCIe link runs below what the GPU and slot support.",
 			"Reseat the GPU or riser and check BIOS settings. This mostly hurts data loading, offloading and multi-GPU traffic without NVLink.", link, show("utilization", busy, "%"))
 	}
@@ -270,6 +328,7 @@ func (a *analysis) pcie(g *telemetry.GPU, busy *float64) {
 	}
 	capacity := pcieLane[int(*g.PCIeGen)] * *g.PCIeWidth
 	if capacity > 0 && (has(g.PCIeRxMBps, capacity*pcieSaturated/100) || has(g.PCIeTxMBps, capacity*pcieSaturated/100)) {
+		a.explained[g.UUID] = true
 		a.add("pcie_saturated", Warning, "high", g.Name(), "Transfers between host and GPU use most of the PCIe bandwidth.",
 			"Keep data on the GPU, avoid CPU offloading of weights or KV cache, and use NVLink for traffic between GPUs.",
 			show("host to GPU", g.PCIeRxMBps, " MB/s"), show("GPU to host", g.PCIeTxMBps, " MB/s"), link, fmt.Sprintf("about %.0f MB/s usable per direction", capacity))
@@ -295,6 +354,7 @@ func (a *analysis) container(c *telemetry.Container) {
 		g := &a.s.GPUs[i]
 		if slices.Contains(c.GPUs, g.UUID) && below(g.Busy(), busyLow) {
 			starved = true
+			a.explained[g.UUID] = true
 			cpu = append(cpu, show(g.Name()+" utilization", g.Busy(), "%"))
 		}
 	}
@@ -312,30 +372,46 @@ func (a *analysis) server(s *telemetry.ModelServer) {
 	load := []string{show("requests waiting", s.Waiting, " on average"), show("running", s.Running, ""), show("KV cache used", s.KVCachePct, "%"),
 		show("preemptions", s.PreemptionsPerMin, "/min"), show("time to first token p95", s.TTFTP95Ms, " ms"), show("queue time p95", s.QueueP95Ms, " ms")}
 	var busiest *float64
+	working := false // tensor cores or memory are heavily used
 	for i := range a.s.GPUs {
 		if g := &a.s.GPUs[i]; slices.Contains(s.GPUs, g.UUID) {
 			if b := g.Busy(); b != nil && (busiest == nil || *b > *busiest) {
 				busiest = b
 			}
-			load = append(load, show(g.Name()+" utilization", g.Busy(), "%"))
+			working = working || has(g.TensorActive, tensorHigh) || has(g.DRAMActive, dramHigh)
+			load = append(load, show(g.Name()+" utilization", g.Busy(), "%"), show("tensor cores active", g.TensorActive, "%"), show("memory interface active", g.DRAMActive, "%"))
 		}
 	}
 	preempting := has(s.PreemptionsPerMin, 0.1)
 	if has(s.KVCachePct, kvCacheFull) && (waiting || preempting) || preempting && waiting {
-		a.add("kv_cache_exhausted", Warning, "high", s.Name(), "The KV cache is full, so requests wait or are evicted and recomputed.",
+		// Evictions prove the shortage; a full cache with a queue suggests it.
+		confidence := "medium"
+		if preempting {
+			confidence = "high"
+		}
+		a.add("kv_cache_exhausted", Warning, confidence, s.Name(), "The KV cache is full, so requests wait or are evicted and recomputed.",
 			"Add replicas, or free cache space: shorter maximum context, a quantized model, a higher GPU memory fraction, or tensor parallelism over more GPUs.", load...)
+		for _, id := range s.GPUs {
+			a.explained[id] = true
+		}
 		return
 	}
 	if !waiting {
 		return
 	}
+	for _, id := range s.GPUs {
+		a.explained[id] = true
+	}
 	switch {
 	case busiest == nil:
 		a.add("requests_queued", Warning, "low", s.Name(), "Requests are queuing, but this endpoint could not be linked to GPU data, so the cause is unclear.",
 			"Check the utilization of the GPU that serves it.", load...)
+	case *busiest >= busyHigh && working:
+		a.add("compute_saturated", Warning, "medium", s.Name(), "The GPU works hard and requests are queuing: demand probably exceeds its capacity.",
+			"First rule out a concurrency limit: if the number of running requests sits at vLLM --max-num-seqs or SGLang --max-running-requests, try raising it. Otherwise add replicas or a faster GPU, or reduce work per request with quantization or prefix caching.", load...)
 	case *busiest >= busyHigh:
-		a.add("compute_saturated", Warning, "high", s.Name(), "The GPU is fully busy and requests are queuing: demand exceeds capacity.",
-			"Add replicas or a faster GPU, or reduce work per request with quantization, prefix caching or speculative decoding.", load...)
+		a.add("requests_queued", Warning, "low", s.Name(), "Requests are queuing and the GPU reports high utilization, but that alone does not show that it is full.",
+			"Compare the number of running requests with the engine's limit (vLLM --max-num-seqs, SGLang --max-running-requests). If it sits at the limit, raise it. If not, the GPU is probably full: add replicas.", load...)
 	default:
 		a.add("queue_without_gpu_load", Warning, "medium", s.Name(), "Requests are queuing although the GPU and the KV cache have room.",
 			"Check the engine's concurrency limits (vLLM --max-num-seqs and --max-num-batched-tokens, SGLang --max-running-requests), then CPU limits and tokenization.", load...)
@@ -363,6 +439,9 @@ func (a *analysis) balance() {
 		byLoad := func(x, y *telemetry.GPU) int { return cmp.Compare(*x.Busy(), *y.Busy()) }
 		lo, hi := slices.MinFunc(gpus, byLoad), slices.MaxFunc(gpus, byLoad)
 		if *hi.Busy()-*lo.Busy() >= imbalance {
+			for _, g := range gpus {
+				a.explained[g.UUID] = true
+			}
 			a.add("gpu_imbalance", Warning, "medium", "container "+r.String(), "Its GPUs are unevenly loaded.",
 				"Check that the workload is configured to use every GPU, and how data or layers are split between them.",
 				show(hi.Name()+" utilization", hi.Busy(), "%"), show(lo.Name()+" utilization", lo.Busy(), "%"))

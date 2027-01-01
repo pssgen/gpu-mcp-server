@@ -90,8 +90,8 @@ func TestFleet(t *testing.T) {
 
 	var status struct{ GPUs []telemetry.GPU }
 	call(t, s, "get_gpu_status", map[string]any{"window": "1m"}, &status)
-	if len(status.GPUs) != 6 {
-		t.Fatalf("got %d GPUs, want 6 (nvidia-smi and DCGM must merge by UUID)", len(status.GPUs))
+	if len(status.GPUs) != 8 {
+		t.Fatalf("got %d GPUs, want 8 (nvidia-smi and DCGM must merge by UUID)", len(status.GPUs))
 	}
 	for _, g := range status.GPUs {
 		if g.UtilPct == nil || *g.UtilPct > 100 || g.MemoryTotalMiB == nil || *g.MemoryTotalMiB != 81920 {
@@ -107,10 +107,13 @@ func TestFleet(t *testing.T) {
 	var d diagnose.Report
 	call(t, s, "diagnose_gpu_bottleneck", map[string]any{"window": "1m"}, &d)
 	got := map[string]string{}
+	if len(d.Findings) != 7 {
+		t.Errorf("got %d findings, want 7, with two idle GPUs", len(d.Findings))
+	}
 	for _, f := range d.Findings {
 		got[f.ID] = f.Subject
 	}
-	want := map[string]bool{"kv_cache_exhausted": true, "cpu_starvation": true, "thermal_throttling": true, "idle_allocation": true, "xid_hardware": true}
+	want := map[string]bool{"kv_cache_exhausted": true, "cpu_starvation": true, "thermal_throttling": true, "idle_allocation": true, "gpu_underused": true, "xid_hardware": true}
 	for id := range want {
 		if got[id] == "" {
 			t.Errorf("missing finding %s", id)
@@ -129,8 +132,8 @@ func TestFleet(t *testing.T) {
 	}
 	var containers struct{ Containers []telemetry.Container }
 	call(t, s, "get_container_usage", map[string]any{"window": "1m"}, &containers)
-	if len(containers.Containers) != 5 {
-		t.Errorf("got %d containers, want the 5 that use GPUs", len(containers.Containers))
+	if len(containers.Containers) != 7 {
+		t.Errorf("got %d containers, want the 7 that use GPUs", len(containers.Containers))
 	}
 	call(t, s, "get_container_usage", map[string]any{"namespace": "web", "include_non_gpu": true}, &containers)
 	if len(containers.Containers) != 1 {
