@@ -1,0 +1,27 @@
+global:
+  scrape_interval: 2s
+scrape_configs:
+  - job_name: dcgm-node-a
+    metrics_path: /node-a/metrics
+    honor_labels: true
+    static_configs: [{targets: ["gpusim:9400"]}]
+  # Without honor_labels, the workload's labels become exported_*.
+  - job_name: dcgm-node-b
+    metrics_path: /node-b/metrics
+    static_configs:
+      - targets: ["gpusim:9400"]
+        labels: {namespace: gpu-operator, pod: dcgm-exporter-x7k2p, container: dcgm-exporter}
+  - job_name: cadvisor
+    metrics_path: /cadvisor/metrics
+    honor_labels: true
+    static_configs: [{targets: ["gpusim:9400"]}]
+  - job_name: vllm
+    metrics_path: /vllm/metrics
+    static_configs:
+      - targets: ["gpusim:9400"]
+        labels: {namespace: llm-prod, pod: vllm-llama-0, container: main}
+  - job_name: sglang
+    metrics_path: /sglang/metrics
+    static_configs:
+      - targets: ["gpusim:9400"]
+        labels: {namespace: llm-prod, pod: sglang-qwen-0, container: main}

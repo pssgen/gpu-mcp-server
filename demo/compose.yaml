@@ -1,0 +1,10 @@
+# A simulated GPU fleet with Prometheus on http://localhost:9090.
+name: gpu-mcp-demo
+services:
+  gpusim:
+    build: .
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command: [--config.file=/etc/prometheus/prometheus.yml]
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
